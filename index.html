@@ -37,7 +37,13 @@
 
   /* ---------- calibration ---------- */
   #calib { position:fixed; inset:0; }
-  #liveCanvas { position:absolute; inset:0; width:100%; height:100%; }
+  #calib { z-index:2; }
+  #liveCanvas { position:absolute; inset:0; width:100%; height:100%;
+    background-image: linear-gradient(rgba(62,230,255,.05) 1px, transparent 1px), linear-gradient(90deg, rgba(62,230,255,.05) 1px, transparent 1px);
+    background-size:60px 60px; }
+  /* camera shown by the browser's video compositor (GPU) instead of being redrawn on the canvas */
+  #cam.live { display:block; position:fixed; inset:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1);
+    filter:saturate(.75) contrast(1.05); z-index:1; background:#0b0f14; }
   #sidePanel { position:absolute; top:60px; right:16px; width:230px; background:rgba(17,24,33,.85); border:1px solid var(--line);
     padding:12px; font-size:11px; line-height:1.8; color:var(--dim); }
   #sidePanel .row { display:flex; justify-content:space-between; } #sidePanel .row b { color:var(--txt); font-weight:500; }
@@ -297,7 +303,7 @@ function startCalibration() {
   S.holds = []; S.faces = []; S.chunks = []; S.step = 0;
   $('start').classList.add('hidden'); $('reveal').classList.add('hidden'); $('calib').classList.remove('hidden');
   const badge = $('trackBadge'); badge.className = 'badge'; badge.textContent = 'Tracking: ACTIVE';
-  const cam = $('cam'); $('res').textContent = cam.videoWidth + '×' + cam.videoHeight;
+  const cam = $('cam'); cam.classList.remove('hidden'); cam.classList.add('live'); poseSm = null; $('res').textContent = cam.videoWidth + '×' + cam.videoHeight;
   $('stepDots').innerHTML = STEPS.map(() => '<i></i>').join('');
 
   // Record raw webcam for the whole calibration
@@ -345,25 +351,43 @@ function updateStep(now) {
   }
 }
 
-let lastVidT = -1, fpsFrames = 0, fpsT0 = performance.now();
+let lastVidT = -1, fpsFrames = 0, fpsT0 = performance.now(), frameNo = 0, lastLat = 0, telemT = 0;
 function calibLoop(now) {
   if (S.phase !== 'calibrating') return;
   const cam = $('cam');
   if (cam.readyState >= 2 && cam.currentTime !== lastVidT) {
     lastVidT = cam.currentTime;
     const t0 = performance.now();
-    S.pose.detectForVideo(cam, t0, r => { S.lastPose = r.landmarks?.[0] || null; S.lastPoseConf = r.landmarks?.[0] ? avgVis(r.landmarks[0]) : 0; });
-    const fr = S.face.detectForVideo(cam, t0 + 0.01);
-    S.lastFace = fr.faceLandmarks?.[0] || null;
-    if (S.lastFace) S.faces.push({ t: t0 - S.recStart, pts: packFace(S.lastFace) });
-    $('tLat').textContent = (performance.now() - t0).toFixed(1) + ' ms';
+    // pose every new camera frame; face mesh on alternate frames (it is the heavier model
+    // and only feeds the reveal effects, which interpolate fine at ~15 Hz)
+    S.pose.detectForVideo(cam, t0, r => { S.lastPose = r.landmarks?.[0] ? r.landmarks[0].map(p => ({ x: p.x, y: p.y, visibility: p.visibility })) : null; });
+    if (frameNo++ % 2 === 0) {
+      const fr = S.face.detectForVideo(cam, t0 + 0.01);
+      S.lastFace = fr.faceLandmarks?.[0] || null;
+      if (S.lastFace) S.faces.push({ t: t0 - S.recStart, pts: packFace(S.lastFace) });
+    }
+    lastLat = performance.now() - t0;
     fpsFrames++;
   }
+  smoothPose();
   if (now - fpsT0 > 500) { $('fps').textContent = Math.round(fpsFrames * 1000 / (now - fpsT0)); fpsFrames = 0; fpsT0 = now; }
   drawLive(cam);
-  updateTelemetry();
+  if (now - telemT > 100) { telemT = now; updateTelemetry(); }   // DOM writes at 10 Hz, not every frame
   updateStep(now);
   requestAnimationFrame(calibLoop);
+}
+
+// Adaptive smoothing (one-euro style): heavy when still → no jitter, light when moving → no lag.
+let poseSm = null;
+function smoothPose() {
+  const raw = S.lastPose;
+  if (!raw) { poseSm = null; return; }
+  if (!poseSm) { poseSm = raw.map(p => ({ ...p })); return; }
+  for (let i = 0; i < raw.length; i++) {
+    const s = poseSm[i], p = raw[i], d = Math.hypot(p.x - s.x, p.y - s.y);
+    const a = Math.min(1, 0.3 + d * 25);
+    s.x += (p.x - s.x) * a; s.y += (p.y - s.y) * a; s.visibility = p.visibility;
+  }
 }
 
 const avgVis = lm => lm.reduce((a, p) => a + (p.visibility ?? 1), 0) / lm.length;
@@ -381,24 +405,16 @@ function coverRect(sw, sh, dw, dh) {
 
 const POSE_EDGES = PoseLandmarker.POSE_CONNECTIONS;
 function drawLive(cam) {
-  const c = $('liveCanvas'), dpr = Math.min(2, devicePixelRatio || 1);
-  const W = innerWidth * dpr, H = innerHeight * dpr;
+  const c = $('liveCanvas'), dpr = Math.min(1.5, devicePixelRatio || 1);
+  const W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr);
   if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   const g = c.getContext('2d');
-  g.fillStyle = '#0b0f14'; g.fillRect(0, 0, W, H);
+  g.clearRect(0, 0, W, H);   // video + grid are drawn by CSS underneath; canvas holds overlays only
   if (!cam.videoWidth) return;
   const r = coverRect(cam.videoWidth, cam.videoHeight, W, H);
-  g.save(); g.translate(W, 0); g.scale(-1, 1);            // mirror
-  g.filter = 'saturate(0.75) contrast(1.05)';
-  g.drawImage(cam, r.x, r.y, r.w, r.h); g.filter = 'none';
-  g.restore();
-  // scanline grid for the "professional" look
-  g.strokeStyle = 'rgba(62,230,255,0.05)'; g.lineWidth = 1;
-  for (let x = 0; x < W; x += 60 * dpr) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
-  for (let y = 0; y < H; y += 60 * dpr) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
-  drawSkeleton(g, S.lastPose, r, W, dpr);
+  drawSkeleton(g, poseSm, r, W, dpr);
   drawFaceBox(g, S.lastFace, r, W, dpr);
-  drawGuides(g, S.lastPose, r, W, H, dpr, performance.now() / 1000);
+  drawGuides(g, poseSm, r, W, H, dpr, performance.now() / 1000);
   drawPictogram(S.step, performance.now() / 1000);
 }
 
@@ -582,20 +598,20 @@ const mapPt = (p, r, W) => ({ x: W - (r.x + p.x * r.w), y: r.y + p.y * r.h }); /
 
 function drawSkeleton(g, lm, r, W, dpr) {
   if (!lm) return;
-  g.lineWidth = 3 * dpr; g.strokeStyle = 'rgba(62,230,255,0.9)'; g.shadowColor = '#3ee6ff'; g.shadowBlur = 8 * dpr;
+  // map once, batch everything into single paths (no shadowBlur — it is very slow on canvas)
+  const P = lm.map(p => (p.visibility ?? 1) < 0.4 ? null : mapPt(p, r, W));
+  const bones = new Path2D();
   for (const { start, end } of POSE_EDGES) {
-    const a = lm[start], b = lm[end];
-    if ((a.visibility ?? 1) < 0.4 || (b.visibility ?? 1) < 0.4) continue;
-    const A = mapPt(a, r, W), B = mapPt(b, r, W);
-    g.beginPath(); g.moveTo(A.x, A.y); g.lineTo(B.x, B.y); g.stroke();
+    const A = P[start], B = P[end]; if (!A || !B) continue;
+    bones.moveTo(A.x, A.y); bones.lineTo(B.x, B.y);
   }
-  g.shadowBlur = 0;
-  for (const p of lm) {
-    if ((p.visibility ?? 1) < 0.4) continue;
-    const P = mapPt(p, r, W);
-    g.fillStyle = '#0b0f14'; g.beginPath(); g.arc(P.x, P.y, 4.5 * dpr, 0, 7); g.fill();
-    g.strokeStyle = '#3ee6ff'; g.lineWidth = 1.5 * dpr; g.stroke();
-  }
+  g.lineCap = 'round';
+  g.strokeStyle = 'rgba(62,230,255,0.22)'; g.lineWidth = 9 * dpr; g.stroke(bones);   // glow
+  g.strokeStyle = 'rgba(62,230,255,0.95)'; g.lineWidth = 3 * dpr; g.stroke(bones);
+  const dots = new Path2D(), rad = 4.5 * dpr;
+  for (const p of P) { if (!p) continue; dots.moveTo(p.x + rad, p.y); dots.arc(p.x, p.y, rad, 0, Math.PI * 2); }
+  g.fillStyle = '#0b0f14'; g.fill(dots);
+  g.strokeStyle = '#3ee6ff'; g.lineWidth = 1.5 * dpr; g.stroke(dots);
 }
 
 function drawFaceBox(g, lm, r, W, dpr) {
@@ -622,7 +638,8 @@ function updateTelemetry() {
   const lm = S.lastPose, f = S.lastFace;
   $('tPose').textContent = (lm ? lm.filter(p => (p.visibility ?? 1) > 0.4).length : 0) + '/33';
   $('tFace').textContent = (f ? 478 : 0) + '/478';
-  $('tConf').textContent = (lm ? S.lastPoseConf : 0).toFixed(3);
+  $('tConf').textContent = (lm ? avgVis(lm) : 0).toFixed(3);
+  $('tLat').textContent = lastLat.toFixed(1) + ' ms';
   if (lm) {
     $('tLE').textContent = angle(lm[11], lm[13], lm[15]); $('tRE').textContent = angle(lm[12], lm[14], lm[16]);
     $('tLS').textContent = angle(lm[23], lm[11], lm[13]); $('tRS').textContent = angle(lm[24], lm[12], lm[14]);
@@ -634,7 +651,7 @@ function updateTelemetry() {
 }
 
 function finishCalibration() {
-  S.phase = 'processing';
+  S.phase = 'processing'; $('cam').classList.remove('live'); $('cam').classList.add('hidden');
   const stopped = new Promise(res => S.recorder.onstop = res);
   S.recorder.stop();
   const badge = $('trackBadge'); badge.className = 'badge idle'; badge.textContent = 'Tracking: STANDBY';
