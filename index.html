@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KINETIQ Motion Calibration v2.4.1</title>
+<title>Vectra Mocap Calibration v2.4.1</title>
 <style>
   :root { --bg:#0b0f14; --panel:#111821; --line:#1f2a36; --cyan:#3ee6ff; --dim:#6b7c8f; --txt:#d7e2ee; --ok:#38e08c; --pink:#ff4fd8; }
   * { box-sizing:border-box; }
@@ -86,7 +86,7 @@
 <body>
 
 <div id="topbar">
-  <div class="brand">KINETIQ <span>Motion Calibration v2.4.1</span></div>
+  <div class="brand">VECTRA <span>Mocap Calibration v2.4.1</span></div>
   <div class="kv">Session ID: <b id="sessId">—</b></div>
   <div class="kv">FPS: <b id="fps">0</b></div>
   <div class="kv">Res: <b id="res">—</b></div>
@@ -223,7 +223,7 @@ const S = {
    Model + camera init
    ===================================================================== */
 async function init() {
-  $('sessId').textContent = 'KQ-' + rnd(4) + '-' + rnd(4);
+  $('sessId').textContent = 'VX-' + rnd(4) + '-' + rnd(4);
   try {
     const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
     $('loadStatus').textContent = 'Loading skeletal model…';
@@ -808,7 +808,7 @@ $('revealCanvas').onclick = () => playEdit(!S.outBlob);
 $('dlBtn').onclick = () => {
   if (!S.outBlob) return;
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(S.outBlob); a.download = `kinetiq-calibration-${$('sessId').textContent}.webm`;
+  a.href = URL.createObjectURL(S.outBlob); a.download = `vectra-calibration-${$('sessId').textContent}.webm`;
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 };
 $('againBtn').onclick = () => { wipeSession(false); startCalibration(); };
@@ -817,7 +817,7 @@ $('clearBtn').onclick = () => {
   $('reveal').classList.add('hidden'); $('start').classList.remove('hidden');
   $('startBtn').disabled = false; $('startBtn').textContent = 'BEGIN CALIBRATION';
   $('loadStatus').textContent = 'Session data cleared. Camera released.';
-  $('sessId').textContent = 'KQ-' + rnd(4) + '-' + rnd(4);
+  $('sessId').textContent = 'VX-' + rnd(4) + '-' + rnd(4);
   $('fps').textContent = '0'; $('res').textContent = '—';
 };
 function wipeSession(releaseCamera) {
@@ -829,7 +829,7 @@ function wipeSession(releaseCamera) {
   Object.assign(S, { chunks: [], recBlob: null, recUrl: null, holds: [], faces: [], outBlob: null, outRecorder: null, lastPose: null, lastFace: null });
   $('dlBtn').disabled = true;
   if (releaseCamera && S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; $('cam').srcObject = null; }
-  if (!releaseCamera) $('sessId').textContent = 'KQ-' + rnd(4) + '-' + rnd(4);
+  if (!releaseCamera) $('sessId').textContent = 'VX-' + rnd(4) + '-' + rnd(4);
 }
 
 init();
