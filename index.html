@@ -44,6 +44,9 @@
   #sidePanel h3 { margin:0 0 6px; font-size:11px; color:var(--cyan); letter-spacing:.1em; font-weight:500; }
   #stepPanel { position:absolute; left:50%; bottom:24px; transform:translateX(-50%); width:min(760px,94vw);
     background:rgba(17,24,33,.92); border:1px solid var(--line); padding:16px 18px; }
+  #stepBody { display:flex; gap:16px; align-items:stretch; }
+  #stepMain { flex:1; min-width:0; }
+  #picto { width:120px; height:120px; flex:none; background:#0b0f14; border:1px solid var(--line); }
   #stepHead { display:flex; justify-content:space-between; font-size:11px; color:var(--dim); letter-spacing:.08em; }
   #stepDots { display:flex; gap:5px; } #stepDots i { width:22px; height:4px; background:var(--line); }
   #stepDots i.done { background:var(--ok); } #stepDots i.cur { background:var(--cyan); }
@@ -125,13 +128,16 @@
     <div class="row">Head yaw <b id="tYaw">—</b></div>
     <div class="row">Latency <b id="tLat">—</b></div>
   </div>
-  <div id="stepPanel">
-    <div id="stepHead"><span id="stepNum">STEP 1 / 6</span><div id="stepDots"></div></div>
-    <div id="stepTitle"></div>
-    <div id="stepText"></div>
-    <div id="barWrap"><div id="bar"></div></div>
-    <div id="stepStatus"><span id="stepState"></span><span id="stepTime"></span></div>
-  </div>
+  <div id="stepPanel"><div id="stepBody">
+    <canvas id="picto" width="208" height="208"></canvas>
+    <div id="stepMain">
+      <div id="stepHead"><span id="stepNum">STEP 1 / 6</span><div id="stepDots"></div></div>
+      <div id="stepTitle"></div>
+      <div id="stepText"></div>
+      <div id="barWrap"><div id="bar"></div></div>
+      <div id="stepStatus"><span id="stepState"></span><span id="stepTime"></span></div>
+    </div>
+  </div></div>
 </div>
 
 <!-- processing -->
@@ -318,7 +324,7 @@ function updateStep(now) {
   const el = (now - S.stepT0) / 1000;
   const recT = now - S.recStart;
   if (S.stepPhase === 'prep') {
-    $('stepState').textContent = 'Assume reference pose…';
+    $('stepState').textContent = S.step === 2 ? 'Follow the arrow ↓↑' : S.aligned ? 'Alignment OK ✓ — stay there' : 'Move hands into the highlighted zones';
     $('stepTime').textContent = `T-${Math.max(0, CONFIG.prepSeconds - el).toFixed(1)}s`;
     $('bar').style.width = '0%';
     if (el >= CONFIG.prepSeconds) { S.stepPhase = 'hold'; S.stepT0 = now; S.holds[S.step] = { start: recT, end: null }; }
@@ -392,6 +398,184 @@ function drawLive(cam) {
   for (let y = 0; y < H; y += 60 * dpr) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
   drawSkeleton(g, S.lastPose, r, W, dpr);
   drawFaceBox(g, S.lastFace, r, W, dpr);
+  drawGuides(g, S.lastPose, r, W, H, dpr, performance.now() / 1000);
+  drawPictogram(S.step, performance.now() / 1000);
+}
+
+/* ---------------------------------------------------------------------
+   Pose guides: highlight WHERE each hand goes, relative to the body.
+   Body units: origin = shoulder midpoint, 1 unit = shoulder width,
+   +x = screen right (the user's own right, since the view is mirrored).
+   --------------------------------------------------------------------- */
+const GUIDES = [
+  { targets: [{ a: 'mouth', dx: 0, dy: 0.05, label: 'R HAND', side: 'R' }], gaze: 'left' },
+  { targets: [{ a: 'mid', dx: -0.24, dy: -0.12, label: 'L HAND', side: 'L', r: 0.17 }, { a: 'mid', dx: 0.24, dy: -0.12, label: 'R HAND', side: 'R', r: 0.17 }], gaze: 'left' },
+  { targets: [], crouch: true },
+  { targets: [{ a: 'mid', dx: 0, dy: 0.42, label: 'HANDS', side: 'B', r: 0.3 }] },
+  { targets: [{ a: 'nose', dx: -0.95, dy: 0, label: 'L OPEN', side: 'L', open: true }, { a: 'nose', dx: 0.95, dy: 0, label: 'R OPEN', side: 'R', open: true }], smile: true },
+  { targets: [{ a: 'nose', dx: 0.95, dy: 0, label: 'WAVE', side: 'A', open: true, wave: true }], smile: true },
+];
+let anchorSm = null;
+function bodyAnchors(lm, r, W, H) {
+  let a;
+  const vis = i => lm && (lm[i].visibility ?? 1) > 0.5;
+  if (vis(11) && vis(12) && vis(0)) {
+    const L = mapPt(lm[11], r, W), R = mapPt(lm[12], r, W), N = mapPt(lm[0], r, W);
+    const M1 = mapPt(lm[9], r, W), M2 = mapPt(lm[10], r, W);
+    a = { mid: { x: (L.x + R.x) / 2, y: (L.y + R.y) / 2 }, sw: Math.max(40, Math.hypot(L.x - R.x, L.y - R.y)),
+          nose: N, mouth: { x: (M1.x + M2.x) / 2, y: (M1.y + M2.y) / 2 } };
+  } else { // nobody tracked yet: a default silhouette in the middle of the screen
+    const sw = H * 0.26;
+    a = { mid: { x: W / 2, y: H * 0.58 }, sw, nose: { x: W / 2, y: H * 0.58 - sw * 0.75 }, mouth: { x: W / 2, y: H * 0.58 - sw * 0.55 } };
+  }
+  if (!anchorSm) anchorSm = a;
+  const k = 0.25, lerp = (p, q) => ({ x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k });
+  anchorSm = { mid: lerp(anchorSm.mid, a.mid), nose: lerp(anchorSm.nose, a.nose), mouth: lerp(anchorSm.mouth, a.mouth), sw: anchorSm.sw + (a.sw - anchorSm.sw) * k };
+  return anchorSm;
+}
+function handPts(lm, r, W) {
+  const hand = (w, i) => {
+    if (!lm || (lm[w].visibility ?? 1) < 0.4) return null;
+    const A = mapPt(lm[w], r, W), B = mapPt(lm[i], r, W);
+    return { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 };
+  };
+  return { L: hand(15, 19), R: hand(16, 20) };
+}
+
+function drawGuides(g, lm, r, W, H, dpr, t) {
+  if (S.phase !== 'calibrating') return;
+  const G = GUIDES[S.step]; if (!G) return;
+  const A = bodyAnchors(lm, r, W, H), hands = handPts(lm, r, W), sw = A.sw;
+  const locked = S.stepPhase === 'locked';
+  let allOk = G.targets.length > 0;
+  for (const tg of G.targets) {
+    const base = A[tg.a];
+    let x = base.x + tg.dx * sw, y = base.y + tg.dy * sw;
+    if (tg.wave) x += Math.sin(t * 5) * sw * 0.35;
+    const rad = (tg.r || 0.26) * sw;
+    // which tracked hand should go here
+    const cands = tg.side === 'L' ? [hands.L] : tg.side === 'R' ? [hands.R] : [hands.L, hands.R];
+    const pts = cands.filter(Boolean);
+    const near = pts.sort((p, q) => Math.hypot(p.x - x, p.y - y) - Math.hypot(q.x - x, q.y - y))[0];
+    const ok = locked || (near && Math.hypot(near.x - x, near.y - y) < rad * (tg.wave ? 2.2 : 1.3));
+    if (!ok) allOk = false;
+    drawTarget(g, x, y, rad, tg, ok, near, dpr, t);
+  }
+  if (G.gaze) drawGaze(g, A, sw, dpr, t);
+  if (G.smile) drawSmileCue(g, A, sw, dpr, t);
+  if (G.crouch) drawCrouchCue(g, W, H, dpr, t);
+  S.aligned = allOk;
+}
+
+function drawTarget(g, x, y, rad, tg, ok, hand, dpr, t) {
+  const col = ok ? '56,224,140' : '255,181,71';
+  const pulse = 1 + 0.08 * Math.sin(t * 6);
+  // guide line from the user's hand to where it should be
+  if (hand && !ok) {
+    g.save(); g.setLineDash([6 * dpr, 6 * dpr]); g.lineDashOffset = -t * 40;
+    g.strokeStyle = `rgba(${col},0.7)`; g.lineWidth = 2 * dpr;
+    g.beginPath(); g.moveTo(hand.x, hand.y); g.lineTo(x, y); g.stroke(); g.restore();
+    g.fillStyle = `rgba(${col},0.9)`; g.beginPath(); g.arc(hand.x, hand.y, 5 * dpr, 0, 7); g.fill();
+  }
+  // highlighted drop zone
+  const grd = g.createRadialGradient(x, y, 0, x, y, rad * pulse);
+  grd.addColorStop(0, `rgba(${col},${ok ? 0.45 : 0.32})`); grd.addColorStop(1, `rgba(${col},0.04)`);
+  g.fillStyle = grd; g.beginPath(); g.arc(x, y, rad * pulse, 0, 7); g.fill();
+  g.strokeStyle = `rgba(${col},0.95)`; g.lineWidth = 2.5 * dpr;
+  g.beginPath(); g.arc(x, y, rad * pulse, 0, 7); g.stroke();
+  // rotating outer ticks
+  g.save(); g.translate(x, y); g.rotate(t * 1.2);
+  for (let k = 0; k < 4; k++) { g.rotate(Math.PI / 2); g.beginPath(); g.moveTo(rad * 1.12, 0); g.lineTo(rad * 1.32, 0); g.stroke(); }
+  g.restore();
+  drawHandIcon(g, x, y, rad * 0.55, tg.open, `rgba(${col},0.95)`, dpr);
+  g.font = `600 ${11 * dpr}px monospace`; g.textAlign = 'center'; g.fillStyle = `rgba(${col},1)`;
+  g.fillText(ok ? tg.label + ' ✓' : tg.label, x, y + rad * pulse + 16 * dpr);
+  g.textAlign = 'left';
+}
+function drawHandIcon(g, x, y, s, open, col, dpr) {
+  // palm + fingers (spread when "open")
+  g.save(); g.translate(x, y); g.strokeStyle = col; g.fillStyle = col; g.lineWidth = Math.max(2, s * 0.16); g.lineCap = 'round';
+  g.beginPath(); g.ellipse(0, s * 0.25, s * 0.38, s * 0.42, 0, 0, 7); g.globalAlpha = 0.35; g.fill(); g.globalAlpha = 1; g.stroke();
+  const spread = open ? 0.32 : 0.12;
+  for (let k = 0; k < 4; k++) {
+    const a = -Math.PI / 2 + (k - 1.5) * spread, len = s * (k === 1 || k === 2 ? 0.95 : 0.8);
+    const bx = (k - 1.5) * s * 0.2, by = -s * 0.1;
+    g.beginPath(); g.moveTo(bx, by); g.lineTo(bx + Math.cos(a) * len, by + Math.sin(a) * len); g.stroke();
+  }
+  g.beginPath(); g.moveTo(s * 0.3, s * 0.25); g.lineTo(s * (open ? 0.85 : 0.6), -s * (open ? 0.05 : 0.05)); g.stroke(); // thumb
+  g.restore();
+}
+function drawGaze(g, A, sw, dpr, t) {
+  // user's left = screen left in the mirrored view
+  const x = A.nose.x - sw * 0.75, y = A.nose.y - sw * 0.55, off = (t * 1.5 % 1) * sw * 0.25;
+  g.strokeStyle = 'rgba(255,181,71,0.95)'; g.lineWidth = 3 * dpr; g.lineCap = 'round';
+  for (let k = 0; k < 3; k++) {
+    const cx = x - k * sw * 0.18 - off, a = 1 - k * 0.28;
+    g.globalAlpha = a; g.beginPath(); g.moveTo(cx + sw * 0.08, y - sw * 0.1); g.lineTo(cx, y); g.lineTo(cx + sw * 0.08, y + sw * 0.1); g.stroke();
+  }
+  g.globalAlpha = 1; g.font = `600 ${11 * dpr}px monospace`; g.fillStyle = '#ffb547';
+  g.fillText('LOOK LEFT', x - sw * 0.6, y - sw * 0.16);
+}
+function drawSmileCue(g, A, sw, dpr, t) {
+  const x = A.mouth.x, y = A.mouth.y, w = sw * 0.22;
+  g.strokeStyle = `rgba(255,181,71,${0.6 + 0.4 * Math.sin(t * 4)})`; g.lineWidth = 3 * dpr; g.lineCap = 'round';
+  g.beginPath(); g.arc(x, y - w * 0.5, w, Math.PI * 0.2, Math.PI * 0.8); g.stroke();
+  g.font = `600 ${11 * dpr}px monospace`; g.fillStyle = '#ffb547'; g.textAlign = 'center';
+  g.fillText('SMILE', x, y + w * 1.1); g.textAlign = 'left';
+}
+function drawCrouchCue(g, W, H, dpr, t) {
+  // animated down-then-up arrow + floor band
+  const ph = (t % 2) / 2, down = ph < 0.5, k = down ? ph * 2 : (1 - ph) * 2;
+  const x = W * 0.5, y0 = H * 0.25, y1 = H * 0.75, y = y0 + (y1 - y0) * k;
+  const band = g.createLinearGradient(0, H * 0.78, 0, H);
+  band.addColorStop(0, 'rgba(255,181,71,0)'); band.addColorStop(1, 'rgba(255,181,71,0.28)');
+  g.fillStyle = band; g.fillRect(0, H * 0.78, W, H * 0.22);
+  g.strokeStyle = '#ffb547'; g.lineWidth = 5 * dpr; g.lineCap = 'round';
+  g.setLineDash([10 * dpr, 10 * dpr]); g.beginPath(); g.moveTo(x, y0); g.lineTo(x, y1); g.stroke(); g.setLineDash([]);
+  const s = 26 * dpr, dir = down ? 1 : -1;
+  g.fillStyle = '#ffb547'; g.beginPath(); g.moveTo(x - s, y - dir * s); g.lineTo(x + s, y - dir * s); g.lineTo(x, y + dir * s * 0.4); g.closePath(); g.fill();
+  g.font = `600 ${13 * dpr}px monospace`; g.textAlign = 'center';
+  g.fillText(down ? 'CROUCH ↓ OUT OF FRAME' : 'STAND UP ↑', x, y0 - 14 * dpr); g.textAlign = 'left';
+}
+
+/* mini reference figure in the step panel */
+function drawPictogram(step, t) {
+  const c = $('picto'), g = c.getContext('2d'), W = c.width, U = W * 0.32;
+  g.fillStyle = '#0b0f14'; g.fillRect(0, 0, W, W);
+  g.strokeStyle = 'rgba(62,230,255,0.08)'; g.lineWidth = 1;
+  for (let k = 0; k <= W; k += W / 8) { g.beginPath(); g.moveTo(k, 0); g.lineTo(k, W); g.moveTo(0, k); g.lineTo(W, k); g.stroke(); }
+  let drop = 0;
+  if (step === 2) { const ph = (t % 2) / 2; drop = (ph < 0.5 ? ph * 2 : (1 - ph) * 2) * U * 1.2; }
+  const P = (x, y) => ({ x: W / 2 + x * U, y: W * 0.5 + y * U + drop });
+  const head = P(0, -1.0), sL = P(-0.5, -0.45), sR = P(0.5, -0.45), hip = P(0, 0.7);
+  // hand positions (body units) per step; R = screen right = user's right
+  const wv = Math.sin(t * 5) * 0.3;
+  const HANDS = [
+    [[-0.7, 0.4], [0.05, -0.82]], [[-0.18, -0.5], [0.18, -0.5]], [[-0.7, 0.4], [0.7, 0.4]],
+    [[-0.06, -0.15], [0.06, -0.15]], [[-0.95, -1.0], [0.95, -1.0]], [[-0.7, 0.4], [0.95 + wv, -1.0]],
+  ][step] || [[-0.7, 0.4], [0.7, 0.4]];
+  const hl = P(...HANDS[0]), hr = P(...HANDS[1]);
+  const elbow = (s, h, out) => ({ x: (s.x + h.x) / 2 + out * U * 0.3, y: (s.y + h.y) / 2 + U * 0.22 });
+  g.strokeStyle = '#3ee6ff'; g.lineWidth = 4; g.lineCap = 'round'; g.lineJoin = 'round';
+  g.beginPath(); g.moveTo(sL.x, sL.y); g.lineTo(sR.x, sR.y); g.moveTo((sL.x + sR.x) / 2, sL.y); g.lineTo(hip.x, hip.y); g.stroke();
+  for (const [s, h, o] of [[sL, hl, -1], [sR, hr, 1]]) {
+    const e = elbow(s, h, o); g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(e.x, e.y); g.lineTo(h.x, h.y); g.stroke();
+  }
+  g.beginPath(); g.arc(head.x, head.y, U * 0.32, 0, 7); g.stroke();
+  // face direction / smile
+  if (step <= 1) { g.fillStyle = '#3ee6ff'; g.beginPath(); g.arc(head.x - U * 0.16, head.y - U * 0.04, 3, 0, 7); g.fill(); }
+  if (step >= 4) { g.beginPath(); g.arc(head.x, head.y + U * 0.02, U * 0.15, 0.2 * Math.PI, 0.8 * Math.PI); g.stroke(); }
+  // highlighted hands (the ones that matter this step)
+  const active = [[0, 1], [0, 1], [], [0, 1], [0, 1], [1]][step] || [];
+  const pulse = 7 + Math.sin(t * 6) * 2;
+  [hl, hr].forEach((h, i) => {
+    const on = active.includes(i);
+    g.fillStyle = on ? '#ffb547' : '#3ee6ff';
+    if (on) { g.strokeStyle = 'rgba(255,181,71,0.5)'; g.lineWidth = 2; g.beginPath(); g.arc(h.x, h.y, pulse + 6, 0, 7); g.stroke(); }
+    g.beginPath(); g.arc(h.x, h.y, on ? 7 : 4, 0, 7); g.fill();
+  });
+  if (step <= 1) { g.fillStyle = '#ffb547'; g.font = 'bold 22px monospace'; g.fillText('←', 8, 28); }
+  if (step === 2) { g.fillStyle = '#ffb547'; g.font = 'bold 22px monospace'; g.fillText('↓↑', 8, 28); }
 }
 
 const mapPt = (p, r, W) => ({ x: W - (r.x + p.x * r.w), y: r.y + p.y * r.h }); // mirrored mapping
