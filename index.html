@@ -62,6 +62,31 @@
     #stepText { font-size:12px; }
     #stepHead span { white-space:nowrap; }
   }
+  /* phones: CSS filters on live video force slow compositing */
+  .mobile #cam.live { filter:none; }
+
+  /* phone in landscape: short screen → instructions move to a side column */
+  @media (orientation: landscape) and (max-height: 540px) {
+    #topbar { height:32px; gap:10px; padding:0 10px; font-size:10px; white-space:nowrap; }
+    #topbar .brand span, #kvSess, #kvRes { display:none; }
+    .badge { font-size:9px; padding:2px 6px; }
+    #sidePanel { display:none; }
+    #stepPanel { left:auto; right:8px; top:40px; bottom:8px; transform:none; width:min(300px, 40vw);
+      padding:10px 12px; overflow-y:auto; display:flex; flex-direction:column; justify-content:center; }
+    #stepBody { flex-direction:column; gap:8px; }
+    #picto { width:76px !important; height:76px !important; }
+    #stepTitle { font-size:13px; margin-top:4px; } #stepText { font-size:12px; }
+    #stepStatus { flex-direction:column; gap:2px; }
+    #start { overflow-y:auto; align-items:flex-start; padding:40px 0 12px; }
+    #start .card { padding:16px 20px; line-height:1.5; }
+    #start ul { margin-bottom:12px; }
+    body #proc { gap:12px; } body #procLog { height:90px; }
+    body #reveal { flex-direction:row; gap:14px; }
+    body #revealCanvas { max-width:calc(100vw - 190px); max-height:92vh; border-radius:16px; }
+    body #revealBtns { flex-direction:column; width:160px; }
+    body #revealBtns button { padding:9px 12px; font-size:13px; }
+    body #revealNote { display:none; }
+  }
   #stepBody { display:flex; gap:16px; align-items:stretch; }
   #stepMain { flex:1; min-width:0; }
   #picto { width:120px; height:120px; flex:none; background:#0b0f14; border:1px solid var(--line); }
@@ -208,7 +233,7 @@ const CONFIG = {
   ],
   faceSyncOffsetMs: 0,     // nudge if ears lag/lead the face in the replay
   cutout: true,            // replace background behind the person with pink
-  outW: 1280,              // reveal / download canvas size
+  outW: 1280,              // reveal / download canvas size (long side; orientation follows the camera)
   outH: 720,
 };
 
@@ -232,7 +257,7 @@ const F = { top:0, chin:1, left:2, right:3, cheekL:4, cheekR:5, eyeL:6, eyeR:7, 
 /* ---------------- state ---------------- */
 const S = {
   phase: 'loading',     // loading → ready → calibrating → processing → reveal
-  stream: null, pose: null, face: null, seg: null, worker: null, workerBusy: false,
+  stream: null, pose: null, face: null, seg: null, worker: null, workerBusy: false, engine: '—',
   recorder: null, chunks: [], recStart: 0, recBlob: null, recUrl: null,
   holds: [],            // [{start,end}] ms relative to recording start
   faces: [],            // [{t, pts: Float32Array}] ms relative to recording start
@@ -251,7 +276,7 @@ const POSE_MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmar
 const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 const IS_MOBILE = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
 const DET_W = IS_MOBILE ? 384 : 640;        // tracking input width (landmarks are normalized, so this is free accuracy-wise)
-const FACE_EVERY = IS_MOBILE ? 3 : 2;       // face mesh on every Nth tracked frame
+const FACE_EVERY = IS_MOBILE ? 4 : 2;       // face mesh on every Nth tracked frame
 
 /* Tracking runs in a Web Worker so the camera view + UI never wait on the models.
    (Module workers lack importScripts, which MediaPipe's wasm loader needs → sync-XHR polyfill.) */
@@ -308,7 +333,7 @@ function startWorker() {
     const timer = setTimeout(() => { w.terminate(); reject(new Error('worker timeout')); }, 45000);
     w.onerror = e => { clearTimeout(timer); w.terminate(); reject(new Error(e.message || 'worker error')); };
     w.onmessage = e => {
-      if (e.data.type === 'ready') { clearTimeout(timer); w.onmessage = onWorkerResult; w.onerror = null; resolve(w); }
+      if (e.data.type === 'ready') { clearTimeout(timer); w.onmessage = onWorkerResult; w.onerror = null; S.engine = 'W-' + e.data.delegate; resolve(w); }
       else if (e.data.type === 'error') { clearTimeout(timer); w.terminate(); reject(new Error(e.data.message)); }
     };
     w.postMessage({ type: 'init', poseModel: POSE_MODEL, faceModel: FACE_MODEL, faceIdx: FACE_IDX });
@@ -319,7 +344,7 @@ function onWorkerResult(e) {
   S.workerBusy = false;
   if (S.phase !== 'calibrating') return;
   const p = m.pose;
-  S.lastPose = p ? Array.from({ length: 33 }, (_, i) => ({ x: p[i * 3], y: p[i * 3 + 1], visibility: p[i * 3 + 2] })) : null;
+  setRawPose(p ? Array.from({ length: 33 }, (_, i) => ({ x: p[i * 3], y: p[i * 3 + 1], visibility: p[i * 3 + 2] })) : null);
   if (m.faceChecked) {
     S.lastFace = m.face;
     if (m.face) S.faces.push({ t: m.ts - S.recStart, pts: m.face.pts });
@@ -337,7 +362,7 @@ async function init() {
   try {
     $('loadStatus').textContent = 'Loading tracking models…';
     try { S.worker = await startWorker(); }
-    catch (e) { console.warn('tracking worker unavailable, running on main thread:', e.message); S.worker = null; }
+    catch (e) { console.warn('tracking worker unavailable, running on main thread:', e.message); S.worker = null; S.engine = 'MT-GPU'; }
     const fileset = await FilesetResolver.forVisionTasks(MP + '/wasm');
     if (!S.worker) {
       $('loadStatus').textContent = 'Loading skeletal model…';
@@ -373,7 +398,7 @@ $('startBtn').onclick = async () => {
   try {
     setupAudio(); // must happen inside a user gesture
     if (!S.stream) {
-      S.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, facingMode: 'user' }, audio: false });
+      S.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: IS_MOBILE ? 640 : 1280 }, height: { ideal: IS_MOBILE ? 480 : 720 }, frameRate: { ideal: 30, max: 30 }, facingMode: 'user' }, audio: false });
       const cam = $('cam'); cam.srcObject = S.stream; await cam.play();
     }
     startCalibration();
@@ -409,7 +434,7 @@ function startCalibration() {
 
   // Record raw webcam for the whole calibration
   const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
-  S.recorder = new MediaRecorder(S.stream, { mimeType: mime, videoBitsPerSecond: 5e6 });
+  S.recorder = new MediaRecorder(S.stream, { mimeType: mime, videoBitsPerSecond: IS_MOBILE ? 2.5e6 : 5e6 });
   S.recorder.ondataavailable = e => e.data.size && S.chunks.push(e.data);
   S.recorder.start(500);
   S.recStart = performance.now();
@@ -454,6 +479,7 @@ function updateStep(now) {
 
 let lastVidT = -1, fpsFrames = 0, fpsT0 = performance.now(), frameNo = 0, lastLat = 0, telemT = 0;
 const detCanvas = document.createElement('canvas');
+let skipTick = 0;
 function calibLoop(now) {
   if (S.phase !== 'calibrating') return;
   const cam = $('cam');
@@ -467,13 +493,13 @@ function calibLoop(now) {
         .then(bitmap => S.worker.postMessage({ type: 'frame', bitmap, ts, wantFace }, [bitmap]))
         .catch(() => { S.workerBusy = false; });
     }
-  } else if (fresh) {
+  } else if (fresh && !(IS_MOBILE && (skipTick ^= 1))) {   // phones: track every other camera frame here
     // fallback: main thread, on a small copy of the frame
     lastVidT = cam.currentTime;
     const t0 = performance.now();
     if (detCanvas.width !== DET_W) { detCanvas.width = DET_W; detCanvas.height = Math.round(DET_W * cam.videoHeight / cam.videoWidth); }
     detCanvas.getContext('2d').drawImage(cam, 0, 0, detCanvas.width, detCanvas.height);
-    S.pose.detectForVideo(detCanvas, t0, r => { S.lastPose = r.landmarks?.[0] ? r.landmarks[0].map(p => ({ x: p.x, y: p.y, visibility: p.visibility })) : null; });
+    S.pose.detectForVideo(detCanvas, t0, r => { setRawPose(r.landmarks?.[0] ? r.landmarks[0].map(p => ({ x: p.x, y: p.y, visibility: p.visibility })) : null); });
     if (frameNo++ % FACE_EVERY === 0) {
       const lm = S.face.detectForVideo(detCanvas, t0 + 0.01).faceLandmarks?.[0];
       S.lastFace = lm ? faceInfo(lm) : null;
@@ -483,7 +509,7 @@ function calibLoop(now) {
     fpsFrames++;
   }
   smoothPose();
-  if (now - fpsT0 > 500) { $('fps').textContent = Math.round(fpsFrames * 1000 / (now - fpsT0)); fpsFrames = 0; fpsT0 = now; }
+  if (now - fpsT0 > 500) { $('fps').textContent = Math.round(fpsFrames * 1000 / (now - fpsT0)) + ' · ' + S.engine; fpsFrames = 0; fpsT0 = now; }
   drawLive(cam);
   if (now - telemT > 100) { telemT = now; updateTelemetry(); }   // DOM writes at 10 Hz, not every frame
   updateStep(now);
@@ -496,11 +522,21 @@ function smoothPose() {
   const raw = S.lastPose;
   if (!raw) { poseSm = null; return; }
   if (!poseSm) { poseSm = raw.map(p => ({ ...p })); return; }
+  // between tracking results, extrapolate along the last motion so the skeleton leads instead of trailing
+  const k = rawPrev ? Math.min(1, (performance.now() - rawT) / rawDt) * 0.7 : 0;
   for (let i = 0; i < raw.length; i++) {
-    const s = poseSm[i], p = raw[i], d = Math.hypot(p.x - s.x, p.y - s.y);
-    const a = Math.min(1, 0.3 + d * 25);
-    s.x += (p.x - s.x) * a; s.y += (p.y - s.y) * a; s.visibility = p.visibility;
+    const s = poseSm[i], p = raw[i], q = rawPrev ? rawPrev[i] : p;
+    const tx = p.x + (p.x - q.x) * k, ty = p.y + (p.y - q.y) * k;
+    const d = Math.hypot(tx - s.x, ty - s.y);
+    const a = Math.min(1, 0.45 + d * 30);
+    s.x += (tx - s.x) * a; s.y += (ty - s.y) * a; s.visibility = p.visibility;
   }
+}
+let rawPrev = null, rawT = 0, rawDt = 66;
+function setRawPose(lm) {
+  const now = performance.now();
+  if (lm && S.lastPose) { rawPrev = S.lastPose; rawDt = Math.min(200, Math.max(16, now - rawT)); } else rawPrev = null;
+  rawT = now; S.lastPose = lm;
 }
 
 const avgVis = lm => lm.reduce((a, p) => a + (p.visibility ?? 1), 0) / lm.length;
@@ -518,7 +554,7 @@ function coverRect(sw, sh, dw, dh) {
 
 const POSE_EDGES = PoseLandmarker.POSE_CONNECTIONS;
 function drawLive(cam) {
-  const c = $('liveCanvas'), dpr = Math.min(1.5, devicePixelRatio || 1);
+  const c = $('liveCanvas'), dpr = Math.min(IS_MOBILE ? 1 : 1.5, devicePixelRatio || 1);
   const W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr);
   if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   const g = c.getContext('2d');
@@ -841,10 +877,18 @@ function buildEdit() {
   editTotal = at;
 }
 
+// reveal/download canvas follows the recording's orientation (portrait phone → portrait clip)
+function sizeRevealCanvas(c) {
+  const v = $('pbA'), vw = v.videoWidth || 16, vh = v.videoHeight || 9;
+  const long = IS_MOBILE ? 960 : Math.max(CONFIG.outW, CONFIG.outH);
+  if (vw >= vh) { c.width = long; c.height = Math.round(long * vh / vw / 2) * 2; }
+  else { c.height = long; c.width = Math.round(long * vw / vh / 2) * 2; }
+}
+
 function startReveal() {
   S.phase = 'reveal';
   $('reveal').classList.remove('hidden');
-  const c = $('revealCanvas'); c.width = CONFIG.outW; c.height = CONFIG.outH;
+  const c = $('revealCanvas'); sizeRevealCanvas(c);
   buildEdit();
   S.hearts = Array.from({ length: 26 }, () => newHeart(true));
   requestAnimationFrame(revealLoop);
@@ -901,7 +945,7 @@ function endEdit() {
 const comp = document.createElement('canvas');              // person cut-out layer
 const maskSmall = document.createElement('canvas'); maskSmall.width = 320; maskSmall.height = 180;
 const segIn = document.createElement('canvas'); segIn.width = 320; segIn.height = 180;
-let revealFps = 0;
+let revealFps = 0, segTick = 0, haveMask = false;
 
 function revealLoop(now) {
   if (S.phase !== 'reveal') return;
@@ -945,7 +989,9 @@ function drawPerson(g, v, r, W, H, now) {
   cg.clearRect(0, 0, W, H);
   cg.save(); cg.translate(W, 0); cg.scale(-1, 1); cg.drawImage(v, r.x, r.y, r.w, r.h); cg.restore();
   let masked = false;
-  if (CONFIG.cutout && S.seg) {
+  // phones: refresh the cut-out mask every other frame and reuse it in between
+  if (CONFIG.cutout && S.seg && IS_MOBILE && haveMask && (segTick ^= 1)) masked = true;
+  else if (CONFIG.cutout && S.seg) {
     const sg = segIn.getContext('2d');
     sg.drawImage(v, 0, 0, segIn.width, segIn.height);
     try {
@@ -961,7 +1007,7 @@ function drawPerson(g, v, r, W, H, now) {
           img.data[i * 4 + 3] = p > 0.15 ? Math.min(255, p * 320) : 0;
         }
         mg.putImageData(img, 0, 0);
-        masked = true;
+        masked = haveMask = true;
       });
     } catch (e) { console.warn('segmentation failed', e); }
     if (masked) {
@@ -1060,7 +1106,7 @@ function star(g, x, y, s, col) {
 }
 
 function newHeart(initial) {
-  const W = CONFIG.outW, H = CONFIG.outH;
+  const W = $('revealCanvas').width, H = $('revealCanvas').height;
   return { x: Math.random() * W, y: initial ? Math.random() * H : H + 40, s: 12 + Math.random() * 30,
            vy: 25 + Math.random() * 55, drift: Math.random() * 6, ph: Math.random() * 6.28,
            layer: Math.random() < 0.3 ? 'front' : 'back', hue: Math.random() < 0.5 ? '#ff2d9b' : '#ffffff' };
@@ -1143,6 +1189,7 @@ function wipeSession(releaseCamera) {
   if (!releaseCamera) $('sessId').textContent = 'VX-' + rnd(4) + '-' + rnd(4);
 }
 
+if (IS_MOBILE) document.body.classList.add('mobile');
 init();
 </script>
 </body>
